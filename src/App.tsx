@@ -428,6 +428,43 @@ function IconProject({ name, color, className }: { name: string; color: string; 
 }
 
 /* ============================================================
+   Global "task card drag in progress" flag
+   ------------------------------------------------------------
+   While ANY task card drag is active (dnd-kit task list rows, Kanban board
+   HTML5 drags, calendar rail drags, calendar event drags), the context menu
+   must be completely suppressed: an already-open menu closes instantly and
+   no new menu can open (right-click OR long-press). The only visible drag UI
+   is the dragged task preview, the insertion indicator, and valid drop
+   targets. Normal context-menu behavior is restored automatically when the
+   drag ends or is cancelled.
+   ============================================================ */
+const useTaskDragStore = create<{ dragging: boolean; set: (v: boolean) => void }>((set) => ({
+  dragging: false,
+  set: (v) => set({ dragging: v }),
+}))
+const beginTaskDrag = () => useTaskDragStore.getState().set(true)
+const endTaskDrag = () => useTaskDragStore.getState().set(false)
+/** For drag surfaces without a reliable "drag ended" callback (e.g. the
+ *  react-big-calendar DnD addon, which has no cancel event): flag the drag
+ *  as active and auto-clear it on the next pointer release / dragend. */
+const beginTaskDragUntilRelease = () => {
+  beginTaskDrag()
+  const end = () => {
+    endTaskDrag()
+    window.removeEventListener('mouseup', end, true)
+    window.removeEventListener('touchend', end, true)
+    window.removeEventListener('touchcancel', end, true)
+    window.removeEventListener('dragend', end, true)
+    window.removeEventListener('drop', end, true)
+  }
+  window.addEventListener('mouseup', end, true)
+  window.addEventListener('touchend', end, true)
+  window.addEventListener('touchcancel', end, true)
+  window.addEventListener('dragend', end, true)
+  window.addEventListener('drop', end, true)
+}
+
+/* ============================================================
    Context Menu (shared popup — same style as setting popup #5995)
    ============================================================ */
 type CtxItem =
@@ -439,6 +476,11 @@ function ContextMenu({ x, y, items, onClose }: { x: number; y: number; items: Ct
   const ref = useRef<HTMLDivElement>(null)
   const [pos, setPos] = useState({ x, y })
   const [openSub, setOpenSub] = useState<number | null>(null)
+  // Suppress the menu completely while any task drag is in progress: the
+  // moment a drag starts, close (unmount) this menu so the ONLY drag UI is
+  // the dragged preview + insertion indicator + drop targets.
+  const taskDragging = useTaskDragStore(s => s.dragging)
+  useEffect(() => { if (taskDragging) onClose() }, [taskDragging, onClose])
 
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
@@ -463,6 +505,10 @@ function ContextMenu({ x, y, items, onClose }: { x: number; y: number; items: Ct
     if (ny < 4) ny = 4
     setPos({ x: nx, y: ny })
   }, [x, y])
+
+  // Hard guarantee: render nothing at all while a task drag is active, even
+  // for the single frame before the onClose effect above commits.
+  if (taskDragging) return null
 
   return createPortal(
     <div ref={ref}
@@ -537,7 +583,16 @@ function useContextMenu() {
   const [menu, setMenu] = useState<{ x: number; y: number; items: CtxItem[] } | null>(null)
   const close = () => setMenu(null)
   const node = menu ? <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={close} /> : null
-  return { open: (e: React.MouseEvent, items: CtxItem[]) => { e.preventDefault(); e.stopPropagation(); setMenu({ x: e.clientX, y: e.clientY, items }) }, close, node }
+  return {
+    open: (e: React.MouseEvent, items: CtxItem[]) => {
+      e.preventDefault(); e.stopPropagation()
+      // Never open a context menu while a task card is being dragged.
+      if (useTaskDragStore.getState().dragging) return
+      setMenu({ x: e.clientX, y: e.clientY, items })
+    },
+    close,
+    node,
+  }
 }
 
 function buildTaskMenu(
@@ -814,7 +869,9 @@ function TaskRow({ task, showProject = true, depth = 0 }: { task: Task; showProj
     longPressRef.current.t = setTimeout(() => {
       // Guard: never open the context menu once a drag is in progress. This is
       // the key fix — the drag preview is the ONLY drag-related visual allowed.
-      if (anyDragActiveRef.current) { cancelLongPress(); return }
+      // Check BOTH the local DndContext flag and the global task-drag store so
+      // drags started from any surface (list, kanban, calendar) suppress it.
+      if (anyDragActiveRef.current || useTaskDragStore.getState().dragging) { cancelLongPress(); return }
       longPressRef.current.fired = true
       // synth a fake mouse event for our context menu (only clientX/Y are used)
       const fake = { clientX: longPressRef.current.x, clientY: longPressRef.current.y, preventDefault: () => {}, stopPropagation: () => {} } as unknown as React.MouseEvent
@@ -1173,6 +1230,8 @@ function TaskList({ tasks, showProject = true, empty = 'No tasks', emptyDesc, em
   const handleDragStart = (e: DragStartEvent) => {
     setActiveId(String(e.active.id))
     setIndicator(null)
+    // Globally suppress task context menus for the whole drag duration.
+    beginTaskDrag()
     // Lock the whole document into "drag mode": disables text selection,
     // iOS long-press callout, and native context menu. See body.is-dnd-dragging
     // rules in index.css. This guarantees a mobile long-press ONLY triggers
@@ -1211,6 +1270,7 @@ function TaskList({ tasks, showProject = true, empty = 'No tasks', emptyDesc, em
   const handleDragCancel = () => {
     setActiveId(null)
     setIndicator(null)
+    endTaskDrag() // restore context-menu availability
     if (typeof document !== 'undefined') document.body.classList.remove('is-dnd-dragging')
   }
 
@@ -1254,6 +1314,7 @@ function TaskList({ tasks, showProject = true, empty = 'No tasks', emptyDesc, em
     const over = e.over
     setActiveId(null)
     setIndicator(null)
+    endTaskDrag() // restore context-menu availability
     if (typeof document !== 'undefined') document.body.classList.remove('is-dnd-dragging')
     if (!over || active.id === over.id) return
     const activeId = String(active.id)
@@ -2389,9 +2450,10 @@ function KanbanTaskCard({ task, onDragStart, onDragEnd }: { task: Task; onDragSt
       onDragStart={(e) => {
         e.dataTransfer.setData('text/plain', task.id)
         e.dataTransfer.effectAllowed = 'move'
+        beginTaskDrag() // suppress all context menus while this card is dragged
         onDragStart(task.id)
       }}
-      onDragEnd={onDragEnd}
+      onDragEnd={() => { endTaskDrag(); onDragEnd() }}
       onContextMenu={openMenu}
       onClick={() => setUI({ selected: task.id, details: true })}
       className='panel compact-card p-3 cursor-grab active:cursor-grabbing hover:shadow-sm transition'
@@ -2987,6 +3049,10 @@ function CalendarPage() {
             selectable
             resizable
             popup
+            // Calendar event drags/resizes are also "task card" drags — suppress
+            // context menus for their duration. The rbc DnD addon has no cancel
+            // callback, so the flag auto-clears on the next pointer release.
+            onDragStart={() => beginTaskDragUntilRelease()}
             dragFromOutsideItem={() => dragFromOutsideItem}
             onDropFromOutside={({ start, end, allDay }: any) => {
               const task = outsideTaskId ? taskMap.get(outsideTaskId) : null
@@ -3041,8 +3107,8 @@ function CalendarPage() {
               <div
                 key={task.id}
                 draggable
-                onDragStart={(e) => { e.dataTransfer.setData('text/plain', task.id); e.dataTransfer.effectAllowed = 'move'; setOutsideTaskId(task.id) }}
-                onDragEnd={() => setOutsideTaskId(null)}
+                onDragStart={(e) => { e.dataTransfer.setData('text/plain', task.id); e.dataTransfer.effectAllowed = 'move'; beginTaskDrag(); setOutsideTaskId(task.id) }}
+                onDragEnd={() => { endTaskDrag(); setOutsideTaskId(null) }}
                 onClick={() => setUI({ selected: task.id, details: true })}
                 className={cn('panel p-3 cursor-grab active:cursor-grabbing hover:shadow-sm transition', isActive && 'ring-2 ring-indigo-500/30')}
               >
@@ -3100,8 +3166,8 @@ function CalendarPage() {
                       <div
                         key={task.id}
                         draggable
-                        onDragStart={(e) => { e.dataTransfer.setData('text/plain', task.id); e.dataTransfer.effectAllowed = 'move'; setOutsideTaskId(task.id) }}
-                        onDragEnd={() => { setOutsideTaskId(null); setMobileRailOpen(false) }}
+                        onDragStart={(e) => { e.dataTransfer.setData('text/plain', task.id); e.dataTransfer.effectAllowed = 'move'; beginTaskDrag(); setOutsideTaskId(task.id) }}
+                        onDragEnd={() => { endTaskDrag(); setOutsideTaskId(null); setMobileRailOpen(false) }}
                         onClick={() => { setUI({ selected: task.id, details: true }); setMobileRailOpen(false) }}
                         className={cn('panel p-3 cursor-grab active:cursor-grabbing hover:shadow-sm transition', isActive && 'ring-2 ring-indigo-500/30')}
                       >

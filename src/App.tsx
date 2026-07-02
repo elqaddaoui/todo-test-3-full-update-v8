@@ -7,7 +7,7 @@ import { useForm, Controller } from 'react-hook-form'
 import { z } from 'zod'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { motion, AnimatePresence } from 'framer-motion'
-import { DndContext, PointerSensor, TouchSensor, closestCenter, useSensor, useSensors, type DragEndEvent, type DragMoveEvent, type DragStartEvent } from '@dnd-kit/core'
+import { DndContext, DragOverlay, PointerSensor, TouchSensor, closestCenter, useSensor, useSensors, type DragEndEvent, type DragMoveEvent, type DragStartEvent } from '@dnd-kit/core'
 import { SortableContext, arrayMove, useSortable, verticalListSortingStrategy, type SortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { Calendar as BigCalendar, dateFnsLocalizer, Views, type View, type Event } from 'react-big-calendar'
@@ -791,19 +791,36 @@ function TaskRow({ task, showProject = true, depth = 0 }: { task: Task; showProj
     }))
   }
 
+  // "Is any drag happening right now" — used to guarantee the long-press
+  // context menu can never open once a drag has begun (touch devices).
+  const anyDragActive = useAnyDragActive()
+
   // Long-press handler for touch devices: open menu after 450ms hold without scrolling.
   const longPressRef = useRef<{ t: ReturnType<typeof setTimeout> | null; x: number; y: number; fired: boolean }>({ t: null, x: 0, y: 0, fired: false })
+  const cancelLongPress = () => { if (longPressRef.current.t) { clearTimeout(longPressRef.current.t); longPressRef.current.t = null } }
+  // Keep a live ref of "is a drag active" so the (closured) long-press timer can
+  // read the CURRENT value when it fires rather than the value captured at
+  // touchstart. The TouchSensor activates a drag at 220ms; this long-press
+  // timer fires at 450ms. Without this guard the menu would pop open ~230ms
+  // INTO a drag and interrupt it.
+  const anyDragActiveRef = useRef(anyDragActive)
+  anyDragActiveRef.current = anyDragActive
+  // Once a drag begins anywhere, immediately kill any pending long-press timer
+  // on this row so it can't fire after the drag ends either.
+  useEffect(() => { if (anyDragActive) cancelLongPress() }, [anyDragActive])
   const onTouchStart = (e: React.TouchEvent) => {
     const t = e.touches[0]
     longPressRef.current = { t: null, x: t.clientX, y: t.clientY, fired: false }
     longPressRef.current.t = setTimeout(() => {
+      // Guard: never open the context menu once a drag is in progress. This is
+      // the key fix — the drag preview is the ONLY drag-related visual allowed.
+      if (anyDragActiveRef.current) { cancelLongPress(); return }
       longPressRef.current.fired = true
       // synth a fake mouse event for our context menu (only clientX/Y are used)
       const fake = { clientX: longPressRef.current.x, clientY: longPressRef.current.y, preventDefault: () => {}, stopPropagation: () => {} } as unknown as React.MouseEvent
       openMenu(fake)
     }, 450)
   }
-  const cancelLongPress = () => { if (longPressRef.current.t) { clearTimeout(longPressRef.current.t); longPressRef.current.t = null } }
   const onTouchMove = (e: React.TouchEvent) => {
     const t = e.touches[0]
     if (Math.abs(t.clientX - longPressRef.current.x) > 8 || Math.abs(t.clientY - longPressRef.current.y) > 8) cancelLongPress()
@@ -1020,6 +1037,53 @@ function collectVisibleIds(roots: Task[], all: Task[]): string[] {
    ============================================================ */
 type DropMode = 'inside' | 'above' | 'below'
 type DropIndicator = { targetId: string; mode: DropMode } | null
+
+/* ============================================================
+   Mobile drag preview — the ONLY drag-related visual rendered while a task is
+   being dragged on touch devices. It is a static, non-interactive, slightly
+   scaled-down + low-opacity floating card that mirrors the dragged task so the
+   user can clearly see WHAT they are moving and (together with the untouched
+   insertion indicator) exactly WHERE it will land. Rendered inside dnd-kit's
+   <DragOverlay>, so it follows the finger without disturbing list layout.
+   ============================================================ */
+function TaskDragPreview({ task }: { task: Task }) {
+  const projects = useData(s => s.projects)
+  const tags = useData(s => s.tags)
+  const p = projects.find(x => x.id === task.projectId)
+  const ts = tags.filter(t => task.tags.includes(t.id))
+  return (
+    <div className='task-drag-preview panel p-3'>
+      <div className='flex gap-3 items-start'>
+        <span className='mt-0.5'>{(() => { const I = statusMeta[task.status].icon; return <I className={cn('h-4 w-4', statusMeta[task.status].color)} /> })()}</span>
+        <div className='min-w-0 flex-1'>
+          <div className={cn('text-sm font-medium', task.status === 'done' && 'line-through text-zinc-400')}>{task.title}</div>
+          <div className='mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-zinc-500'>
+            {task.dueDate && (
+              <span className={cn('inline-flex items-center gap-1.5', overdue(task) && 'text-rose-600')}>
+                <CalendarDays className='h-3 w-3' />
+                {format(parseISO(task.dueDate), 'MMM d')}{task.time && ` · ${task.time}`}
+              </span>
+            )}
+            {p && (
+              <span className='inline-flex items-center gap-1.5'>
+                <span className='h-2 w-2 rounded-full' style={{ background: p.color }} />
+                {p.name}
+              </span>
+            )}
+            {priorityBadge(task.priority)}
+            {ts.slice(0, 2).map(t => (
+              <span key={t.id} className='badge bg-black/5 dark:bg-white/5'>
+                <span className='h-1.5 w-1.5 rounded-full' style={{ background: t.color }} />
+                {t.name}
+              </span>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 const DropIndicatorCtx = React.createContext<{ indicator: DropIndicator; activeId: string | null }>({ indicator: null, activeId: null })
 const useDropIndicator = (taskId: string) => {
   const { indicator, activeId } = React.useContext(DropIndicatorCtx)
@@ -1027,6 +1091,10 @@ const useDropIndicator = (taskId: string) => {
   if (!indicator || indicator.targetId !== taskId) return { isActive: false, mode: null as DropMode | null }
   return { isActive: false, mode: indicator.mode }
 }
+/** True when ANY task in the current DndContext is being dragged. Used by
+ *  TaskRow (mobile) to suppress the long-press context menu so it can never
+ *  fire mid-drag. */
+const useAnyDragActive = () => React.useContext(DropIndicatorCtx).activeId !== null
 
 /* Hide-Done context — when set, TaskRow filters out any Done subtasks from
    its rendered children (used by the All Tasks page "Done" filter so that
@@ -1038,6 +1106,9 @@ function TaskList({ tasks, showProject = true, empty = 'No tasks', emptyDesc, em
   const setParent = useData(s => s.setParent)
   const updateTask = useData(s => s.updateTask)
   const allTasks = useData(s => s.tasks)
+  // Mobile gets a dedicated floating drag preview via <DragOverlay>; desktop
+  // keeps its existing behavior (transform on the live row) untouched.
+  const isMobile = useMedia('(max-width: 640px)')
 
   /* Pending-drop confirmation — shown when the user drags a Done task above /
      below a non-Done sibling OR into a non-Done parent. Confirming flips the
@@ -1265,6 +1336,16 @@ function TaskList({ tasks, showProject = true, empty = 'No tasks', emptyDesc, em
             {visible.map(t => <TaskRow key={t.id} task={t} showProject={showProject} />)}
           </div>
         </SortableContext>
+        {/* Mobile-only floating drag preview. On desktop we render nothing here
+            so the existing live-row transform behavior is preserved exactly. */}
+        {isMobile && (
+          <DragOverlay dropAnimation={null} zIndex={9999}>
+            {activeId ? (() => {
+              const t = allTasks.find(x => x.id === activeId)
+              return t ? <TaskDragPreview task={t} /> : null
+            })() : null}
+          </DragOverlay>
+        )}
       </DndContext>
       </HideDoneCtx.Provider>
       {pendingDrop && (

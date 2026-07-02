@@ -1507,6 +1507,72 @@ body.is-dnd-dragging *{
 }
 
 /* ============================================================
+   Mobile drag preview (rendered inside dnd-kit <DragOverlay>) — the ONLY
+   drag-related visual on touch devices. Slightly scaled down + low opacity so
+   it reads as a "lifted" floating copy that follows the finger. Non-interactive.
+   ============================================================ */
+.task-drag-preview{
+  /* Slightly smaller than the real row + translucent → clear "floating" cue. */
+  transform: scale(.92);
+  opacity: .82;
+  pointer-events: none;
+  cursor: grabbing;
+  box-shadow: 0 22px 48px -12px rgba(0,0,0,.35), 0 0 0 1px hsl(var(--focus) / .4);
+  /* Keep the preview compact and readable regardless of the source row height. */
+  max-width: 92vw;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.dark .task-drag-preview{
+  box-shadow: 0 26px 54px -12px rgba(0,0,0,.7), 0 0 0 1px hsl(var(--focus) / .5);
+}
+
+/* ============================================================
+   Mobile drag lock hardening — while a task drag is in progress on a touch
+   device, neutralize EVERY interaction that could interrupt / glitch the drag:
+   long-press callout, text selection & highlight, hover / press visuals,
+   focus changes, and stray taps on interactive controls inside rows. The drag
+   preview above is the only thing allowed to react. Everything is restored the
+   instant the drag ends (the body.is-dnd-dragging class is removed).
+   ============================================================ */
+@media (max-width: 640px){
+  body.is-dnd-dragging{
+    /* Kill iOS text-selection highlight / magnifier during the drag. */
+    -webkit-tap-highlight-color: transparent;
+  }
+  /* No text can be selected or highlighted anywhere while dragging. */
+  body.is-dnd-dragging *,
+  body.is-dnd-dragging *::before,
+  body.is-dnd-dragging *::after{
+    -webkit-user-select: none !important;
+    user-select: none !important;
+    -webkit-touch-callout: none !important;
+    -webkit-tap-highlight-color: transparent !important;
+  }
+  /* Freeze hover / active / press visuals on the (collapsed) source row and
+     every other row so nothing flickers under the moving finger. */
+  body.is-dnd-dragging .task-row.task-row-draggable:hover,
+  body.is-dnd-dragging .task-row.task-row-draggable:active{
+    cursor: grabbing;
+    transform: none;
+    box-shadow: none;
+  }
+  /* Block taps on the in-row interactive controls (menu / favorite / status /
+     expand) during the drag so a drop can't accidentally trigger them or steal
+     focus. Re-enabled automatically when the lock class is removed. */
+  body.is-dnd-dragging .task-row .task-row-menu,
+  body.is-dnd-dragging .task-row .task-favorite-toggle,
+  body.is-dnd-dragging .task-row .subtask-toggle{
+    pointer-events: none !important;
+  }
+  /* Never surface the hover-only "actions" button mid-drag. */
+  body.is-dnd-dragging .task-row .task-row-menu{
+    opacity: 0 !important;
+  }
+}
+
+/* ============================================================
    v4 UPDATE — Calendar mobile: Week / Month / Agenda all usable
    ============================================================ */
 
